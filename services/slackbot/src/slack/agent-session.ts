@@ -22,6 +22,7 @@ import {
   thinkingContextBlock
 } from './render'
 import { clipLines } from './streaming'
+import { slackStreamRecipientUserId } from './ids'
 
 type Segment = {
   id: string
@@ -48,6 +49,7 @@ type AgentSessionState = {
   parentTs: string
   recipientTeamId: string
   recipientUserId: string
+  streamRecipientUserId?: string
   title: string
   header?: string
   finalCommentaryMarkdown?: string
@@ -101,10 +103,6 @@ function headerMarkdown(header: string): string {
   return `_${header.trim()}_`
 }
 
-function headerBlock(header: string): AnyBlock {
-  return { type: 'markdown', text: headerMarkdown(header) }
-}
-
 const sessions = new Map<string, AgentSessionState>()
 const sessionQueues = new Map<string, Promise<void>>()
 const THINKING_STATUS = 'Thinking...'
@@ -126,12 +124,21 @@ export class AgentSessionRenderer {
   async open(input: OpenAgentSessionInput): Promise<{ sessionId: string }> {
     const id = ulid()
     const header = input.header?.trim() || undefined
+    const streamRecipientUserId = slackStreamRecipientUserId(input.recipientUserId)
+    if (!streamRecipientUserId && input.recipientUserId.trim()) {
+      logWarn('slack_agent_session_live_stream_disabled', {
+        channel_id: input.channel,
+        thread_ts: input.parentTs,
+        recipient_user_id: input.recipientUserId
+      })
+    }
     sessions.set(id, {
       id,
       channel: input.channel,
       parentTs: input.parentTs,
       recipientTeamId: input.recipientTeamId,
       recipientUserId: input.recipientUserId,
+      streamRecipientUserId,
       title: input.title ?? 'Execution steps',
       header,
       segments: [newSegment()],
@@ -151,7 +158,11 @@ export class AgentSessionRenderer {
     return await this.queueText(state, segment, markdown)
   }
 
-  async textDelta(sessionId: string, markdownDelta: string, opts: TextOptions = {}): Promise<number> {
+  async textDelta(
+    sessionId: string,
+    markdownDelta: string,
+    opts: TextOptions = {}
+  ): Promise<number> {
     if (!markdownDelta) return 0
     const state = requireSession(sessionId)
     const segment = currentSegment(state)
@@ -159,6 +170,7 @@ export class AgentSessionRenderer {
     const lastIndex = segment.textParts.length - 1
     if (lastIndex >= 0) segment.textParts[lastIndex] += markdownDelta
     else segment.textParts.push(markdownDelta)
+    if (!canLiveStream(state)) return 0
     if (opts.flush === false) {
       const accepted = appendPendingTextWithinLiveLimit(segment, markdownDelta)
       return accepted
@@ -181,10 +193,11 @@ export class AgentSessionRenderer {
   ): Promise<void> {
     if (!blocks.length) return
     const state = requireSession(sessionId)
+    if (!canLiveStream(state)) return
     const segment = currentSegment(state)
     await this.streamChunks(state, segment, [
       ...(opts.planPrefix === false ? [] : this.planPrefix(state, segment)),
-      { type: 'blocks', blocks }
+      { type: 'blocks', blocks } as unknown as AnyChunk
     ])
   }
 
@@ -218,6 +231,17 @@ export class AgentSessionRenderer {
     state.done = true
     state.finalCommentaryMarkdown = opts.commentaryMarkdown
     state.finalAnswerMarkdown = opts.answerMarkdown
+    if (!canLiveStream(state)) {
+      try {
+        return { streamedTextChars: 0 }
+      } finally {
+        for (const segment of state.segments) clearPendingFlush(segment)
+        if (!state.statusCleared) {
+          state.statusCleared = await this.setStatus(sessionId, '')
+        }
+        sessions.delete(sessionId)
+      }
+    }
     const streamFinalUpdates = opts.streamFinalUpdates ?? true
     let closed = false
     let streamedTextChars = 0
@@ -341,7 +365,7 @@ export class AgentSessionRenderer {
     chunks: AnyChunk[]
   ): Promise<void> {
     raiseStreamError(segment)
-    if (!chunks.length || segment.closed) return
+    if (!chunks.length || segment.closed || !canLiveStream(state)) return
     const effectiveChunks = this.withHeaderPrefix(state, segment, chunks)
     if (!segment.streamTs) {
       const initialChunksUsed = await this.ensureStream(state, segment, effectiveChunks)
@@ -364,6 +388,7 @@ export class AgentSessionRenderer {
     opts: { force?: boolean; planPrefix?: boolean } = {}
   ): Promise<number> {
     raiseStreamError(segment)
+    if (!canLiveStream(state)) return 0
     const planPrefix = opts.planPrefix !== false
     if (segment.pendingText && segment.pendingTextPlanPrefix !== planPrefix) {
       await this.flushText(state, segment, { force: true })
@@ -464,6 +489,7 @@ export class AgentSessionRenderer {
     segment: Segment,
     task: StreamTask
   ): Promise<void> {
+    if (!canLiveStream(state)) return
     if (!shouldStreamTaskUpdate(segment, task.id)) return
     const taskChunk = taskUpdateChunk(task)
     const chunks = [...this.planPrefix(state, segment), taskChunk]
@@ -475,6 +501,7 @@ export class AgentSessionRenderer {
     segment: Segment,
     initialChunks: AnyChunk[]
   ): Promise<boolean> {
+    if (!canLiveStream(state)) return false
     if (segment.streamTs) return false
     if (segment.streamStartPromise) {
       await segment.streamStartPromise
@@ -487,7 +514,7 @@ export class AgentSessionRenderer {
         channel: state.channel,
         thread_ts: state.parentTs,
         recipient_team_id: state.recipientTeamId,
-        recipient_user_id: state.recipientUserId,
+        recipient_user_id: state.streamRecipientUserId,
         task_display_mode: 'plan',
         chunks
       })
@@ -696,6 +723,10 @@ function currentSegment(state: AgentSessionState): Segment {
   return state.segments.at(-1) ?? newSegment()
 }
 
+function canLiveStream(state: AgentSessionState): boolean {
+  return Boolean(state.streamRecipientUserId)
+}
+
 function streamedTextSourceChars(state: AgentSessionState): number {
   return state.segments.reduce((total, segment) => total + segment.streamedTextSourceChars, 0)
 }
@@ -724,6 +755,14 @@ function requireSession(id: string): AgentSessionState {
 
 function raiseStreamError(segment: Segment): void {
   if (segment.streamError) throw segment.streamError
+}
+
+function clearPendingFlush(segment: Segment): void {
+  if (segment.pendingTextTimer) {
+    clearTimeout(segment.pendingTextTimer)
+    segment.pendingTextTimer = undefined
+  }
+  segment.pendingTextFlush = undefined
 }
 
 function hasVisibleStreamChunks(chunks: AnyChunk[]): boolean {

@@ -17,6 +17,7 @@ import {
   renderStatusBlock,
   type StatusMetadata
 } from './render'
+import { slackStreamRecipientUserId } from './ids'
 
 type SlackCallResult = WebAPICallResult & { ok?: boolean; error?: string }
 
@@ -80,11 +81,12 @@ export class SlackEdgeClient {
     recipientUserId?: string
     taskDisplayMode?: 'plan' | 'timeline' | 'dense'
   }): Promise<ChatStartStreamResponse> {
+    const recipientUserId = slackStreamRecipientUserId(opts.recipientUserId)
     const response = await this.client.chat.startStream({
       channel: opts.channel,
       thread_ts: opts.threadTs,
-      recipient_team_id: opts.recipientTeamId,
-      recipient_user_id: opts.recipientUserId,
+      ...(opts.recipientTeamId ? { recipient_team_id: opts.recipientTeamId } : {}),
+      ...(recipientUserId ? { recipient_user_id: recipientUserId } : {}),
       task_display_mode: opts.taskDisplayMode,
       chunks: opts.chunks ?? markdownToStreamChunks(opts.markdown ?? ' ')
     })

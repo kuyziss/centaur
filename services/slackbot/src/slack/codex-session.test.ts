@@ -73,6 +73,58 @@ describe('CodexSessionRenderer', () => {
     ).toBe('')
   })
 
+  it('completes bot-recipient sessions without live streaming', async () => {
+    const calls: Array<{ method: string; params: any }> = []
+    const client = {
+      assistant: {
+        threads: {
+          setStatus: async (params: any) => {
+            calls.push({ method: 'assistant.threads.setStatus', params })
+            return { ok: true }
+          }
+        }
+      },
+      chat: {
+        startStream: async (params: any) => {
+          calls.push({ method: 'chat.startStream', params })
+          throw new Error('startStream should not be called for bot recipients')
+        },
+        appendStream: async (params: any) => {
+          calls.push({ method: 'chat.appendStream', params })
+          return { ok: true }
+        },
+        stopStream: async (params: any) => {
+          calls.push({ method: 'chat.stopStream', params })
+          return { ok: true }
+        },
+        update: async (params: any) => {
+          calls.push({ method: 'chat.update', params })
+          return { ok: true }
+        }
+      }
+    }
+
+    const { sessionId } = await new AgentSessionRenderer(client as any).open({
+      channel: 'C123',
+      parentTs: '1778866921.505479',
+      recipientTeamId: 'T123',
+      recipientUserId: 'B09M49G6H7C',
+      title: 'Centaur execution'
+    })
+    const renderer = new CodexSessionRenderer(client as any)
+
+    const result = await renderer.event(sessionId, {
+      type: 'result',
+      text: 'PONG'
+    })
+
+    expect(result.done).toBe(true)
+    expect(result.streamedAnswerChars).toBe(0)
+    expect(calls.some(call => call.method === 'chat.startStream')).toBe(false)
+    expect(calls.some(call => call.method === 'chat.appendStream')).toBe(false)
+    expect(calls.some(call => call.method === 'chat.stopStream')).toBe(false)
+  })
+
   it('ignores duplicate terminal events after the session is already done', async () => {
     const calls: Array<{ method: string; params: any }> = []
     const client = {
@@ -1265,9 +1317,9 @@ describe('CodexSessionRenderer', () => {
       console.log = originalLog
     }
 
-    expect(
-      logCalls.filter(call => call[0] === 'slack_codex_suspicious_answer_delta')
-    ).toHaveLength(0)
+    expect(logCalls.filter(call => call[0] === 'slack_codex_suspicious_answer_delta')).toHaveLength(
+      0
+    )
   })
 
   it('reports only Slack-visible streamed answer chars after live text is capped', async () => {

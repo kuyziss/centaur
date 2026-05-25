@@ -39,6 +39,59 @@ describe('AgentSessionRenderer', () => {
     expect(setStatusCalls.length).toBe(1)
   })
 
+  it('keeps bot-recipient sessions off Slack live streaming', async () => {
+    const calls: Array<{ method: string; params: any }> = []
+    const client = {
+      assistant: {
+        threads: {
+          setStatus: async (params: any) => {
+            calls.push({ method: 'assistant.threads.setStatus', params })
+            return { ok: true }
+          }
+        }
+      },
+      chat: {
+        startStream: async (params: any) => {
+          calls.push({ method: 'chat.startStream', params })
+          throw new Error('startStream should not be called for bot recipients')
+        },
+        appendStream: async (params: any) => {
+          calls.push({ method: 'chat.appendStream', params })
+          return { ok: true }
+        },
+        stopStream: async (params: any) => {
+          calls.push({ method: 'chat.stopStream', params })
+          return { ok: true }
+        },
+        update: async (params: any) => {
+          calls.push({ method: 'chat.update', params })
+          return { ok: true }
+        }
+      }
+    }
+
+    const renderer = new AgentSessionRenderer(client as any)
+    const { sessionId } = await renderer.open({
+      channel: 'C123',
+      parentTs: '1778866921.505479',
+      recipientTeamId: 'T123',
+      recipientUserId: 'B09M49G6H7C',
+      title: 'Centaur execution'
+    })
+
+    const accepted = await renderer.text(sessionId, 'Working...')
+    await renderer.step(sessionId, { id: 's1', title: 'Investigate', status: 'in_progress' })
+    const done = await renderer.done(sessionId, {
+      answerMarkdown: 'Final answer will be delivered by the fallback path.'
+    })
+
+    expect(accepted).toBe(0)
+    expect(done.streamedTextChars).toBe(0)
+    expect(calls.some(call => call.method === 'chat.startStream')).toBe(false)
+    expect(calls.some(call => call.method === 'chat.appendStream')).toBe(false)
+    expect(calls.some(call => call.method === 'chat.stopStream')).toBe(false)
+  })
+
   it('streams pending text before appending inline task updates', async () => {
     const calls: Array<{ method: string; params: any }> = []
     const client = {

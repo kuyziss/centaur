@@ -14,6 +14,7 @@ import { CodexSessionRenderer, hasActiveCodexSession } from './slack/codex-sessi
 import { EventDeduper, slackDedupKey } from './slack/dedup'
 import { duplicateSlackAlertText, type DuplicateSlackEventDetails } from './slack/duplicate-alert'
 import { EnvSlackInstallationStore, SlackClientResolver } from './slack/installations'
+import { slackStreamRecipientUserId } from './slack/ids'
 import { normalizeSlackEnvelope } from './slack/normalize'
 import { markdownToStreamChunks } from './slack/render'
 import { verifySlackSignature } from './slack/signature'
@@ -230,12 +231,13 @@ app.post('/api/slack/streams/start', apiKeyMiddleware, async c => {
   }>()
   const { client } = await resolver.resolve({})
   try {
+    const recipientUserId = slackStreamRecipientUserId(body.recipient_user_id)
     const response = await client.chat.startStream({
       channel: body.channel,
       thread_ts: body.thread_ts,
       chunks: body.chunks ?? markdownToStreamChunks(body.markdown ?? ' '),
-      recipient_team_id: body.recipient_team_id,
-      recipient_user_id: body.recipient_user_id,
+      ...(body.recipient_team_id ? { recipient_team_id: body.recipient_team_id } : {}),
+      ...(recipientUserId ? { recipient_user_id: recipientUserId } : {}),
       task_display_mode: body.task_display_mode
     })
     if (!response.ok) return c.json(response, 502)
